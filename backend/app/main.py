@@ -85,7 +85,7 @@ async def startup_event():
     print("⏱️  Symbol load summary refresher thread started.")
 
     # Start configurable intraday RSI crossover monitoring
-    threading.Thread(target=start_intraday_rsi_monitoring, daemon=True).start()
+    start_intraday_rsi_monitoring()
     print("📣 Intraday RSI monitor thread started.")
 
 

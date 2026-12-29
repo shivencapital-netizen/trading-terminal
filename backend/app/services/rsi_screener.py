@@ -2,7 +2,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import List, Optional, Tuple
 
-from sqlalchemy import and_, func
+from sqlalchemy import and_, func, text
 from sqlalchemy.orm import Session
 
 from app.models.candles_1m import Candle1m
@@ -11,18 +11,32 @@ from app.models.rsi_signal_cache import RSISignalCache
 
 
 DIRECTIONS = {"above", "below"}
+TIMEFRAMES = {"1h", "4h", "daily", "weekly"}
 
 
-def _get_daily_closes_desc(db: Session, symbol: str, limit_days: int) -> List[float]:
+def _get_closes_desc(db: Session, symbol: str, timeframe: str, limit_bars: int) -> List[float]:
+    if timeframe == "1h":
+        bucket = func.date_trunc("hour", Candle1m.start_time)
+    elif timeframe == "4h":
+        bucket = func.date_bin(
+            text("INTERVAL '4 hours'"),
+            Candle1m.start_time,
+            text("TIMESTAMPTZ '2000-01-03 00:00:00+00'"),
+        )
+    elif timeframe == "weekly":
+        bucket = func.date_trunc("week", Candle1m.start_time)
+    else:
+        bucket = func.date(Candle1m.start_time)
+
     day_subquery = (
         db.query(
-            func.date(Candle1m.start_time).label("candle_day"),
+            bucket.label("candle_bucket"),
             func.max(Candle1m.start_time).label("last_ts"),
         )
         .filter(Candle1m.symbol == symbol)
-        .group_by(func.date(Candle1m.start_time))
-        .order_by(func.date(Candle1m.start_time).desc())
-        .limit(limit_days)
+        .group_by(bucket)
+        .order_by(bucket.desc())
+        .limit(limit_bars)
         .subquery()
     )
 
@@ -32,7 +46,7 @@ def _get_daily_closes_desc(db: Session, symbol: str, limit_days: int) -> List[fl
             day_subquery,
             and_(
                 Candle1m.start_time == day_subquery.c.last_ts,
-                func.date(Candle1m.start_time) == day_subquery.c.candle_day,
+                bucket == day_subquery.c.candle_bucket,
             ),
         )
         .filter(Candle1m.symbol == symbol)
@@ -94,17 +108,21 @@ def run_rsi_crossover_screener(
     rsi_period: int = 14,
     rsi_level: float = 59,
     direction: str = "above",
+    timeframe: str = "daily",
     symbol_contains: Optional[str] = None,
 ):
     direction_l = direction.lower()
     if direction_l not in DIRECTIONS:
         raise ValueError("direction must be 'above' or 'below'")
+    timeframe_l = timeframe.lower()
+    if timeframe_l not in TIMEFRAMES:
+        raise ValueError("timeframe must be one of: 1h, 4h, daily, weekly")
     if rsi_period < 2:
         raise ValueError("rsi_period must be >= 2")
     if rsi_level < 0 or rsi_level > 100:
         raise ValueError("rsi_level must be between 0 and 100")
 
-    lookback_days = rsi_period + 120
+    lookback_bars = rsi_period + 120
 
     latest_query = db.query(
         LatestCandle1m.symbol,
@@ -120,7 +138,7 @@ def run_rsi_crossover_screener(
 
     results = []
     for symbol, day_open, last_price, updated_at in latest_rows:
-        closes_desc = _get_daily_closes_desc(db, symbol, lookback_days)
+        closes_desc = _get_closes_desc(db, symbol, timeframe_l, lookback_bars)
         if len(closes_desc) < rsi_period + 2:
             continue
 
@@ -152,6 +170,7 @@ def run_rsi_crossover_screener(
                 "prev_day_close": float(prev_day_close) if prev_day_close is not None else None,
                 "percent_change": round(percent_change, 2) if percent_change is not None else None,
                 "rsi_period": rsi_period,
+                "timeframe": timeframe_l,
                 "rsi_level": float(rsi_level),
                 "rsi_prev": round(float(rsi_prev), 4),
                 "rsi_curr": round(float(rsi_curr), 4),
@@ -168,6 +187,7 @@ def refresh_rsi_crossover_cache(
     rsi_period: int = 14,
     rsi_level: float = 59,
     direction: str = "above",
+    timeframe: str = "daily",
     symbol_contains: Optional[str] = None,
 ):
     direction_l = direction.lower()
@@ -183,6 +203,7 @@ def refresh_rsi_crossover_cache(
         rsi_period=rsi_period,
         rsi_level=rsi_level,
         direction=direction_l,
+        timeframe=timeframe,
         symbol_contains=symbol_contains,
     )
 
@@ -191,6 +212,7 @@ def refresh_rsi_crossover_cache(
             RSISignalCache.rsi_period == rsi_period,
             RSISignalCache.rsi_level == float(rsi_level),
             RSISignalCache.direction == direction_l,
+            RSISignalCache.timeframe == timeframe.lower(),
         ).delete(synchronize_session=False)
 
         now_ny = datetime.now(ZoneInfo("America/New_York"))
@@ -208,6 +230,7 @@ def refresh_rsi_crossover_cache(
                 rsi_period=rsi_period,
                 rsi_level=float(rsi_level),
                 direction=direction_l,
+                timeframe=timeframe.lower(),
                 open=row.get("open"),
                 last_price=row.get("last_price"),
                 prev_day_close=row.get("prev_day_close"),
@@ -225,6 +248,7 @@ def refresh_rsi_crossover_cache(
             "rsi_period": rsi_period,
             "rsi_level": float(rsi_level),
             "direction": direction_l,
+            "timeframe": timeframe.lower(),
         }
     except Exception:
         db.rollback()
@@ -236,11 +260,15 @@ def clear_rsi_crossover_cache(
     rsi_period: int = 14,
     rsi_level: float = 59,
     direction: str = "above",
+    timeframe: str = "daily",
     symbol_contains: Optional[str] = None,
 ):
     direction_l = direction.lower()
     if direction_l not in DIRECTIONS:
         raise ValueError("direction must be 'above' or 'below'")
+    timeframe_l = timeframe.lower()
+    if timeframe_l not in TIMEFRAMES:
+        raise ValueError("timeframe must be one of: 1h, 4h, daily, weekly")
     if rsi_period < 2:
         raise ValueError("rsi_period must be >= 2")
     if rsi_level < 0 or rsi_level > 100:
@@ -251,6 +279,7 @@ def clear_rsi_crossover_cache(
             RSISignalCache.rsi_period == rsi_period,
             RSISignalCache.rsi_level == float(rsi_level),
             RSISignalCache.direction == direction_l,
+            RSISignalCache.timeframe == timeframe_l,
         )
 
         if symbol_contains:
@@ -263,6 +292,7 @@ def clear_rsi_crossover_cache(
             "rsi_period": rsi_period,
             "rsi_level": float(rsi_level),
             "direction": direction_l,
+            "timeframe": timeframe_l,
         }
     except Exception:
         db.rollback()
@@ -274,11 +304,15 @@ def get_rsi_crossover_cache(
     rsi_period: int = 14,
     rsi_level: float = 59,
     direction: str = "above",
+    timeframe: str = "daily",
     symbol_contains: Optional[str] = None,
 ):
     direction_l = direction.lower()
     if direction_l not in DIRECTIONS:
         raise ValueError("direction must be 'above' or 'below'")
+    timeframe_l = timeframe.lower()
+    if timeframe_l not in TIMEFRAMES:
+        raise ValueError("timeframe must be one of: 1h, 4h, daily, weekly")
     if rsi_period < 2:
         raise ValueError("rsi_period must be >= 2")
     if rsi_level < 0 or rsi_level > 100:
@@ -288,6 +322,7 @@ def get_rsi_crossover_cache(
         RSISignalCache.rsi_period == rsi_period,
         RSISignalCache.rsi_level == float(rsi_level),
         RSISignalCache.direction == direction_l,
+        RSISignalCache.timeframe == timeframe_l,
     )
 
     if symbol_contains:
@@ -307,6 +342,7 @@ def get_rsi_crossover_cache(
             "rsi_prev": row.rsi_prev,
             "rsi_curr": row.rsi_curr,
             "direction": row.direction,
+            "timeframe": row.timeframe,
             "updated_at": row.source_updated_at.isoformat() if row.source_updated_at else None,
             "cached_at": row.cached_at.isoformat() if row.cached_at else None,
         }

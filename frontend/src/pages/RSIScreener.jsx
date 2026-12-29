@@ -19,6 +19,7 @@ export default function RSIScreener() {
   const [activeTab, setActiveTab] = useState("clear");
   const [rsiPeriod, setRsiPeriod] = useState(14);
   const [rsiLevel, setRsiLevel] = useState(59);
+  const [timeframe, setTimeframe] = useState("daily");
   const [direction, setDirection] = useState("above");
   const [symbolContains, setSymbolContains] = useState("");
 
@@ -32,6 +33,7 @@ export default function RSIScreener() {
       rsi_period: String(rsiPeriod),
       rsi_level: String(rsiLevel),
       direction,
+      timeframe,
     });
     if (symbolContains.trim()) {
       params.set("symbol_contains", symbolContains.trim().toUpperCase());
@@ -54,7 +56,7 @@ export default function RSIScreener() {
       if (!res.ok) {
         setError(data.detail || "Failed to refresh RSI cache");
       } else {
-        setMessage(`Cache refreshed. Saved ${data.count || 0} symbols for RSI ${rsiLevel}.`);
+        setMessage(`Cache refreshed. Saved ${data.count || 0} symbols for ${timeframe} RSI ${rsiLevel}.`);
       }
     } catch (err) {
       setError(err.message || "Request failed");
@@ -78,7 +80,7 @@ export default function RSIScreener() {
       if (!res.ok) {
         setError(data.detail || "Failed to clear RSI cache");
       } else {
-        setMessage(`Cleared ${data.count || 0} cached rows for RSI ${rsiLevel}.`);
+        setMessage(`Cleared ${data.count || 0} cached rows for ${timeframe} RSI ${rsiLevel}.`);
         setRows([]);
       }
     } catch (err) {
@@ -130,7 +132,7 @@ export default function RSIScreener() {
         >
           <h1 style={{ margin: 0, fontSize: "30px", letterSpacing: "0.3px" }}>RSI Screener</h1>
           <div style={{ marginTop: "8px", fontSize: "15px", opacity: 0.95 }}>
-            Daily RSI threshold crossover scan
+            {timeframe} RSI threshold crossover scan
           </div>
         </div>
 
@@ -201,6 +203,15 @@ export default function RSIScreener() {
                 />
               </Field>
 
+              <Field label="Timeframe">
+                <select value={timeframe} onChange={(e) => setTimeframe(e.target.value)} style={inputStyle}>
+                  <option value="1h">1 Hour</option>
+                  <option value="4h">4 Hours</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                </select>
+              </Field>
+
               <Field label="Cross Direction">
                 <select value={direction} onChange={(e) => setDirection(e.target.value)} style={inputStyle}>
                   <option value="above">Crossed Above (from below)</option>
@@ -268,6 +279,7 @@ export default function RSIScreener() {
                   <tr style={{ background: "#f8fafc" }}>
                     <th style={thStyle}>Symbol</th>
                     <th style={thStyle}>Signal Date</th>
+                    <th style={thStyle}>Timeframe</th>
                     <th style={thStyle}>Open</th>
                     <th style={thStyle}>Last</th>
                     <th style={thStyle}>% Change</th>
@@ -283,7 +295,7 @@ export default function RSIScreener() {
                 <tbody>
                   {rows.length === 0 && (
                     <tr>
-                      <td colSpan={12} style={{ padding: "16px", color: "#6b7280", textAlign: "center" }}>
+                      <td colSpan={13} style={{ padding: "16px", color: "#6b7280", textAlign: "center" }}>
                         No screening results loaded yet. Click Load Screening Results.
                       </td>
                     </tr>
@@ -306,6 +318,7 @@ export default function RSIScreener() {
                           </a>
                         </td>
                         <td style={tdText}>{row.signal_date || "-"}</td>
+                        <td style={tdText}>{row.timeframe || timeframe}</td>
                         <td style={tdNum}>{formatNum(row.open)}</td>
                         <td style={tdNum}>{formatNum(row.last_price)}</td>
                         <td style={{ ...tdNum, color: up ? "#0f9d58" : down ? "#d93025" : "#475467", fontWeight: 700 }}>

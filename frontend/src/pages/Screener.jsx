@@ -74,6 +74,13 @@ export default function Screener({
   const [sortField, setSortField] = useState(hasUniverse ? "qqq_rank" : "symbol");
   const [sortDirection, setSortDirection] = useState("asc");
   const [isLiveMarketOpen, setIsLiveMarketOpen] = useState(() => isRegularMarketHours());
+  const [sectorCards, setSectorCards] = useState([]);
+  const [importantDates, setImportantDates] = useState([
+    { label: "Next Fed meeting", value: "Loading..." },
+    { label: "Next CPI release", value: "Loading..." },
+    { label: "Next economic data", value: "Loading..." },
+    { label: "Next US market holiday", value: "Loading..." },
+  ]);
 
   const buildQueryParams = () => {
     const params = new URLSearchParams();
@@ -259,6 +266,9 @@ export default function Screener({
     }
 
     setIsLiveMarketOpen(isRegularMarketHours());
+    fetchSectorCards();
+
+    const sectorIntervalId = window.setInterval(fetchSectorCards, 60000);
 
     const intervalMs = breakoutEnabled ? BREAKOUT_REFRESH_INTERVAL_MS : LIVE_REFRESH_INTERVAL_MS;
 
@@ -274,7 +284,10 @@ export default function Screener({
       }
     }, intervalMs);
 
-    return () => window.clearInterval(intervalId);
+    return () => {
+      window.clearInterval(intervalId);
+      window.clearInterval(sectorIntervalId);
+    };
   }, [mode, universeSymbols, breakoutEnabled, breakoutLookbackDays]);
 
   const handleSelectSymbol = async (symbol) => {
@@ -390,13 +403,6 @@ export default function Screener({
     AMZN: "Jul 25, 2026",
     META: "Jul 24, 2026",
   };
-
-  const importantDates = [
-    { label: "Next Fed meeting", value: "Sep 17-18, 2026" },
-    { label: "Next CPI release", value: "Aug 13, 2026" },
-    { label: "Next economic data", value: "Aug 28, 2026 - FOMC minutes" },
-    { label: "Next US market holiday", value: "Sep 1, 2026 - Labor Day" },
-  ];
 
   const vixQuote = {
     label: "CBOE VIX",
@@ -548,6 +554,45 @@ export default function Screener({
     ? earningsCalendar[displayedSymbol] ?? "TBD"
     : null;
 
+  const fetchSectorCards = async () => {
+    try {
+      const res = await fetch("http://127.0.0.1:8000/api/v1/screener/sectors");
+      if (!res.ok) return;
+      const data = await res.json();
+      setSectorCards(Array.isArray(data) ? data : []);
+    } catch (err) {
+      console.error("Sector market data error:", err);
+    }
+  };
+
+  // Fetch important dates data from the backend
+  const fetchImportantDates = async () => {
+    try {
+      const res = await fetch("http://127.0.0.1:8000/api/v1/screener/market-dates");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.dates)) {
+        setImportantDates(data.dates);
+      }
+    } catch (err) {
+      console.error("Important dates fetch error:", err);
+    }
+  };
+
+  useEffect(() => {
+    fetchImportantDates();
+    const intervalId = window.setInterval(fetchImportantDates, 3600000); // Refresh hourly
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (mode === "live" && isLiveMarketOpen) {
+      fetchSectorCards();
+    }
+  }, [mode, isLiveMarketOpen]);
+
   return (
     <div className="screener-layout">
       <div className="screener-main">
@@ -620,7 +665,7 @@ export default function Screener({
       <div
         className="screener-market-panel"
         style={{
-          width: "360px",
+          width: "420px",
           padding: "20px",
           background: "#ffffff",
           borderLeft: "1px solid #e5e5e5",
@@ -646,6 +691,88 @@ export default function Screener({
 
         {/* VIX moved into Important Info panel (compact) */}
 
+        {mode === "live" && (
+          <div
+            style={{
+              marginBottom: "18px",
+              background: "#ffffff",
+              borderRadius: "12px",
+              padding: "12px",
+              border: "1px solid #e5e5e5",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
+              <div style={{ fontSize: "15px", fontWeight: 700, color: "#222" }}>Sector 15m Watch</div>
+              <button type="button" onClick={fetchSectorCards} style={{ border: "none", background: "none", color: "#1a73e8", fontSize: "11px", fontWeight: 700, cursor: "pointer" }}>
+                Refresh
+              </button>
+            </div>
+
+            {sectorCards.length === 0 ? (
+              <div style={{ fontSize: "12px", color: "#777" }}>Loading sector movement...</div>
+            ) : (
+              <div>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "44px 1fr 56px 52px 52px 40px",
+                    gap: "4px",
+                    padding: "4px",
+                    borderBottom: "1px solid #dde3ea",
+                    color: "#777",
+                    fontSize: "9px",
+                    fontWeight: 700,
+                    textTransform: "uppercase",
+                  }}
+                >
+                  <div>ETF</div>
+                  <div>Sector</div>
+                  <div style={{ textAlign: "right" }}>Price</div>
+                  <div style={{ textAlign: "right" }}>Today%</div>
+                  <div style={{ textAlign: "right" }}>15m%</div>
+                  <div style={{ textAlign: "right" }}>Signal</div>
+                </div>
+
+                {sectorCards.map((sector) => {
+                  const move15m = sector.change_15m_percent;
+                  const todayChange = sector.change_percent;
+                  const isUp = sector.alert === "UP";
+                  const isDown = sector.alert === "DOWN";
+                  return (
+                    <div
+                      key={sector.symbol}
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "44px 1fr 56px 52px 52px 40px",
+                        alignItems: "center",
+                        gap: "4px",
+                        padding: "5px 4px",
+                        borderBottom: "1px solid #f1f3f5",
+                        fontSize: "10px",
+                      }}
+                    >
+                      <strong style={{ color: "#333" }}>{sector.symbol}</strong>
+                      <span style={{ color: "#777", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sector.name}</span>
+                      <div style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", color: "#333", fontWeight: 600 }}>
+                        {sector.price == null ? "-" : `$${sector.price.toFixed(2)}`}
+                      </div>
+                      <div style={{ textAlign: "right", fontWeight: 700, color: todayChange == null ? "#777" : todayChange >= 0 ? "#0f9d58" : "#d93025" }}>
+                        {todayChange == null ? "-" : `${todayChange >= 0 ? "+" : ""}${todayChange.toFixed(2)}%`}
+                      </div>
+                      <div style={{ textAlign: "right", fontWeight: 700, color: move15m == null ? "#777" : move15m >= 0 ? "#0f9d58" : "#d93025" }}>
+                        {move15m == null ? "-" : `${move15m >= 0 ? "+" : ""}${move15m.toFixed(2)}%`}
+                      </div>
+                      <div style={{ textAlign: "right", fontWeight: 800, color: isUp ? "#0f9d58" : isDown ? "#d93025" : "#777" }}>
+                        {sector.alert || "WAIT"}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         <div
           style={{
             marginTop: "18px",
@@ -670,80 +797,14 @@ export default function Screener({
                 color: "#222",
               }}
             >
-              Important Info
+              Important Dates
             </div>
             <div style={{ fontSize: "11px", color: "#666" }}>
-              Macro + earnings
-            </div>
-          </div>
-
-          {/* compact VIX tile aligned to the right inside the panel */}
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "10px" }}>
-            <div
-              style={{
-                padding: "8px 10px",
-                background: "#f8f9fa",
-                borderRadius: "10px",
-                border: "1px solid #e8eaed",
-                textAlign: "right",
-                minWidth: "92px",
-              }}
-            >
-              <div style={{ fontSize: "10px", color: "#777", textTransform: "uppercase" }}>{vixQuote.label}</div>
-              <div style={{ fontSize: "14px", fontWeight: 700, color: "#111" }}>{vixQuote.value}</div>
-              <div style={{ fontSize: "11px", color: "#555" }}>{vixQuote.trend}</div>
+              Refreshed hourly
             </div>
           </div>
 
           <div style={{ display: "grid", gap: "10px" }}>
-            {selectedSymbol && selectedStockIv && (
-              <div
-                style={{
-                  padding: "12px 14px",
-                  background: "#f8f9fa",
-                  borderRadius: "10px",
-                  border: "1px solid #e8eaed",
-                }}
-              >
-                <div style={{ fontSize: "11px", color: "#555" }}>
-                  {selectedSymbol} IV snapshot
-                </div>
-                <div
-                  style={{
-                    marginTop: "8px",
-                    display: "grid",
-                    gridTemplateColumns: "1fr 1fr",
-                    gap: "8px",
-                  }}
-                >
-                  <div>
-                    <div style={{ fontSize: "10px", color: "#777", textTransform: "uppercase" }}>
-                      IV
-                    </div>
-                    <div style={{ fontSize: "14px", fontWeight: 700, color: "#111" }}>
-                      {selectedStockIv.iv}
-                    </div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: "10px", color: "#777", textTransform: "uppercase" }}>
-                      IV Rank
-                    </div>
-                    <div style={{ fontSize: "14px", fontWeight: 700, color: "#111" }}>
-                      {selectedStockIv.rank}
-                    </div>
-                  </div>
-                  <div style={{ gridColumn: "1 / -1" }}>
-                    <div style={{ fontSize: "10px", color: "#777", textTransform: "uppercase" }}>
-                      IV Percentile
-                    </div>
-                    <div style={{ fontSize: "14px", fontWeight: 700, color: "#111" }}>
-                      {selectedStockIv.percentile}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
             {importantDates.map((item) => (
               <div
                 key={item.label}
@@ -768,122 +829,6 @@ export default function Screener({
                   {item.value}
                 </div>
               </div>
-            ))}
-
-            {selectedStockEarnings && (
-              <div
-                style={{
-                  padding: "10px 12px",
-                  background: "#f8f9fa",
-                  borderRadius: "10px",
-                  border: "1px solid #e8eaed",
-                }}
-              >
-                <div style={{ fontSize: "11px", color: "#555" }}>
-                  {selectedSymbol} earnings release
-                </div>
-                <div
-                  style={{
-                    marginTop: "3px",
-                    fontSize: "13px",
-                    fontWeight: 600,
-                    color: "#111",
-                  }}
-                >
-                  {selectedStockEarnings}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div
-          style={{
-            marginTop: "18px",
-            background: "#ffffff",
-            borderRadius: "12px",
-            padding: "18px",
-            border: "1px solid #e5e5e5",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: "14px",
-            }}
-          >
-            <div
-              style={{
-                fontSize: "15px",
-                fontWeight: 700,
-                color: "#222",
-              }}
-            >
-              Top business news
-            </div>
-            <div style={{ fontSize: "12px", color: "#666" }}>
-              Global + related
-            </div>
-          </div>
-        </div>
-
-        <div
-          style={{
-            marginTop: "18px",
-            background: "#ffffff",
-            borderRadius: "12px",
-            padding: "18px",
-            border: "1px solid #e5e5e5",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: "14px",
-            }}
-          >
-            <div
-              style={{
-                fontSize: "15px",
-                fontWeight: 700,
-                color: "#222",
-              }}
-            >
-              Top business news
-            </div>
-            <div style={{ fontSize: "12px", color: "#666" }}>
-              Global + related
-            </div>
-          </div>
-
-          <div style={{ display: "grid", gap: "10px" }}>
-            {relatedNews.map((item) => (
-              <a
-                key={item.title}
-                href={item.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                style={{
-                  padding: "10px 12px",
-                  background: "#f8f9fa",
-                  borderRadius: "8px",
-                  border: "1px solid #e8eaed",
-                  color: "inherit",
-                  textDecoration: "none",
-                  display: "block",
-                }}
-              >
-                <div style={{ fontSize: "12px", fontWeight: 600, color: "#111" }}>
-                  {item.title}
-                </div>
-                <div style={{ fontSize: "11px", color: "#555", marginTop: "4px" }}>
-                  {item.source} · {item.time}
-                </div>
-              </a>
             ))}
           </div>
         </div>

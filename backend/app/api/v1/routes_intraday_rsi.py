@@ -7,6 +7,10 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.models.intraday_rsi_monitor import IntradayRsiAlert, IntradayRsiMonitor
+from app.services.intraday_rsi_monitor import (
+    start_intraday_rsi_monitoring,
+    stop_intraday_rsi_monitoring,
+)
 
 router = APIRouter()
 
@@ -16,6 +20,7 @@ class MonitorRequest(BaseModel):
     symbols: list[str] = Field(min_length=1, max_length=500)
     rsi_period: int = Field(default=14, ge=2, le=100)
     rsi_level: float = Field(default=59, ge=0, le=100)
+    timeframe: Literal["5m", "15m", "1h", "1d"] = "5m"
     direction: Literal["both", "up", "down"] = "both"
     sms_enabled: bool = False
     sms_phone: str | None = Field(default=None, max_length=32)
@@ -40,6 +45,7 @@ def _serialize_monitor(monitor: IntradayRsiMonitor) -> dict:
         "symbols": monitor.symbols,
         "rsi_period": monitor.rsi_period,
         "rsi_level": monitor.rsi_level,
+        "timeframe": monitor.timeframe,
         "direction": monitor.direction,
         "sms_enabled": monitor.sms_enabled,
         "sms_phone": monitor.sms_phone,
@@ -101,6 +107,8 @@ def delete_monitor(monitor_id: int, db: Session = Depends(get_db)):
     db.delete(monitor)
     db.query(IntradayRsiAlert).filter(IntradayRsiAlert.monitor_id == monitor_id).delete()
     db.commit()
+    if db.query(IntradayRsiMonitor.id).filter(IntradayRsiMonitor.is_active.is_(True)).first() is None:
+        stop_intraday_rsi_monitoring()
     return {"id": monitor_id, "deleted": True}
 
 
@@ -109,9 +117,14 @@ def start_monitor(monitor_id: int, db: Session = Depends(get_db)):
     monitor = db.query(IntradayRsiMonitor).filter(IntradayRsiMonitor.id == monitor_id).first()
     if monitor is None:
         raise HTTPException(status_code=404, detail="RSI monitor not found.")
+    db.query(IntradayRsiMonitor).filter(
+        IntradayRsiMonitor.id != monitor_id,
+        IntradayRsiMonitor.is_active.is_(True),
+    ).update({IntradayRsiMonitor.is_active: False}, synchronize_session=False)
     monitor.is_active = True
     monitor.last_error = None
     db.commit()
+    start_intraday_rsi_monitoring()
     return _serialize_monitor(monitor)
 
 
@@ -122,6 +135,8 @@ def stop_monitor(monitor_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="RSI monitor not found.")
     monitor.is_active = False
     db.commit()
+    if db.query(IntradayRsiMonitor.id).filter(IntradayRsiMonitor.is_active.is_(True)).first() is None:
+        stop_intraday_rsi_monitoring()
     return _serialize_monitor(monitor)
 
 

@@ -13,6 +13,7 @@ class IntradayRsiMonitor(Base):
     symbols = Column(JSON, nullable=False)
     rsi_period = Column(Integer, nullable=False, default=14)
     rsi_level = Column(Float, nullable=False, default=59)
+    timeframe = Column(String(10), nullable=False, default="5m")
     direction = Column(String(10), nullable=False, default="both")
     sms_enabled = Column(Boolean, nullable=False, default=False)
     sms_phone = Column(String(32), nullable=True)

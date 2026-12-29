@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, Date, DateTime, UniqueConstraint, Index
+from sqlalchemy import Column, Integer, String, Float, Date, DateTime, Index
 from app.db.base_class import Base
 
 
@@ -12,6 +12,7 @@ class RSISignalCache(Base):
     rsi_period = Column(Integer, nullable=False)
     rsi_level = Column(Float, nullable=False)
     direction = Column(String(10), nullable=False)
+    timeframe = Column(String(10), nullable=False, default="daily")
 
     open = Column(Float, nullable=True)
     last_price = Column(Float, nullable=True)
@@ -25,13 +26,15 @@ class RSISignalCache(Base):
     cached_at = Column(DateTime(timezone=True), nullable=False)
 
     __table_args__ = (
-        UniqueConstraint(
+        Index(
+            "uq_rsi_signal_cache_unique",
             "symbol",
             "signal_date",
             "rsi_period",
             "rsi_level",
             "direction",
-            name="uq_rsi_signal_cache_unique",
+            "timeframe",
+            unique=True,
         ),
         Index(
             "ix_rsi_signal_cache_query",
@@ -39,5 +42,6 @@ class RSISignalCache(Base):
             "rsi_period",
             "rsi_level",
             "direction",
+            "timeframe",
         ),
     )

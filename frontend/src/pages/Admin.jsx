@@ -26,6 +26,7 @@ export default function Admin({ theme, onThemeChange }) {
     symbols: "ALL",
     rsi_period: 14,
     rsi_level: 59,
+    timeframe: "5m",
     direction: "both",
     sms_enabled: false,
     sms_phone: "",
@@ -69,7 +70,7 @@ export default function Admin({ theme, onThemeChange }) {
       const body = await response.json();
       if (!response.ok) throw new Error(body.detail || "Could not create monitor.");
       setForm((current) => ({ ...current, name: "Intraday RSI", sms_enabled: false, sms_phone: "" }));
-      setMessage("Monitor saved. Click Start to begin scanning live one-minute candles.");
+      setMessage("Monitor saved. Click Start to begin scanning live candles.");
       await loadMonitorData();
     } catch (error) {
       setMessage(error.message);
@@ -151,6 +152,7 @@ export default function Admin({ theme, onThemeChange }) {
           <label>Symbols<input name="symbols" value={form.symbols} onChange={updateForm} placeholder="ALL or AAPL, MSFT, NVDA" required /></label>
           <label>RSI period<input name="rsi_period" type="number" min="2" max="100" value={form.rsi_period} onChange={updateForm} /></label>
           <label>RSI level<input name="rsi_level" type="number" min="0" max="100" step="0.1" value={form.rsi_level} onChange={updateForm} /></label>
+          <label>Timeframe<select name="timeframe" value={form.timeframe} onChange={updateForm}><option value="5m">5 minutes</option><option value="15m">15 minutes</option><option value="1h">1 hour</option><option value="1d">1 day</option></select></label>
           <label>Direction<select name="direction" value={form.direction} onChange={updateForm}><option value="both">Above and below</option><option value="up">Crossing above</option><option value="down">Crossing below</option></select></label>
           <label className="intraday-monitor-checkbox"><input name="sms_enabled" type="checkbox" checked={form.sms_enabled} onChange={updateForm} /> Send SMS alerts</label>
           <label>SMS phone<input name="sms_phone" value={form.sms_phone} onChange={updateForm} placeholder="+15551234567" /></label>
@@ -160,7 +162,7 @@ export default function Admin({ theme, onThemeChange }) {
         <div className="intraday-monitor-list">
           {monitors.map((monitor) => (
             <article className="intraday-monitor-row" key={monitor.id}>
-              <div><strong>{monitor.name}</strong><span>{monitor.symbols.join(", ")} · RSI({monitor.rsi_period}) at {monitor.rsi_level} · {monitor.direction}</span></div>
+              <div><strong>{monitor.name}</strong><span>{monitor.symbols.join(", ")} · RSI({monitor.rsi_period}) at {monitor.rsi_level} · {monitor.timeframe} · {monitor.direction}</span></div>
               <div className="intraday-monitor-actions">
                 <span className={monitor.is_active ? "monitor-live" : "monitor-stopped"}>{monitor.is_active ? "RUNNING" : "STOPPED"}</span>
                 <button type="button" onClick={() => setMonitorState(monitor, monitor.is_active ? "stop" : "start")}>{monitor.is_active ? "Stop" : "Start"}</button>
@@ -174,7 +176,7 @@ export default function Admin({ theme, onThemeChange }) {
           <h3>Recent crossovers</h3>
           {alerts.length === 0 ? <p>No RSI crossovers detected yet.</p> : (
             <table><thead><tr><th>Stock</th><th>Signal</th><th>RSI</th><th>Time</th><th>Close</th></tr></thead><tbody>
-              {alerts.map((alert) => <tr key={alert.id}><td>{alert.symbol}</td><td>{alert.direction === "up" ? "Crossed above" : "Crossed below"} {alert.rsi_level}</td><td>{alert.rsi_previous.toFixed(2)} → {alert.rsi_current.toFixed(2)}</td><td>{new Date(alert.candle_timestamp).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</td><td>${alert.close.toFixed(2)}</td></tr>)}
+              {alerts.map((alert) => <tr key={alert.id}><td><a href={`https://finance.yahoo.com/chart/${encodeURIComponent(String(alert.symbol || "").toUpperCase())}`} target="_blank" rel="noopener noreferrer" title={`Open ${alert.symbol} Yahoo Finance chart`}>{alert.symbol}</a></td><td>{alert.direction === "up" ? "Crossed above" : "Crossed below"} {alert.rsi_level}</td><td>{alert.rsi_previous.toFixed(2)} → {alert.rsi_current.toFixed(2)}</td><td>{new Date(alert.candle_timestamp).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</td><td>${alert.close.toFixed(2)}</td></tr>)}
             </tbody></table>
           )}
         </div>

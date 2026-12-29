@@ -1,14 +1,26 @@
 from sqlalchemy.orm import Session
-from sqlalchemy import func
-from datetime import date
+from sqlalchemy import func, text
+from datetime import date, timedelta
+from types import SimpleNamespace
+from time import monotonic
 from typing import Optional
 
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockSnapshotRequest
+from alpaca.data.enums import DataFeed
+
+from app.core.config import get_alpaca_credentials
 from app.core.market_hours import ny_now
 from app.models.intraday import IntradayCandle
 from app.models.candles_1m import Candle1m
 from app.models.latest_candle_1m import LatestCandle1m
 from app.models.history_screener import HistoryScreenerRun, HistoryScreenerResult
 from app.schemas.screener import ScreenerFilters
+
+
+PREVIOUS_CLOSE_CACHE = {}
+HISTORY_SCREENER_CACHE = {}
+HISTORY_SCREENER_CACHE_SECONDS = 30
 
 
 def get_sparkline(candles, limit=30):
@@ -21,17 +33,75 @@ def get_sparkline(candles, limit=30):
 
 
 def get_previous_day_last_close(db: Session, symbol: str, session_date: date):
-    """Return the latest 1m close before the provided session date."""
+    """Return a recent prior-session 1m close; reject stale deleted history."""
+    oldest_acceptable_date = session_date - timedelta(days=7)
     row = (
         db.query(Candle1m.close)
         .filter(
             Candle1m.symbol == symbol,
             func.date(Candle1m.start_time) < session_date,
+            func.date(Candle1m.start_time) >= oldest_acceptable_date,
         )
         .order_by(Candle1m.start_time.desc())
         .first()
     )
     return float(row[0]) if row else None
+
+
+def get_previous_close_map(db: Session, symbols: list[str], session_date: date) -> dict:
+    """
+    Prefer recent stored history, then fill missing/stale symbols from Alpaca's
+    previous_daily_bar snapshot. Cache once per trading date.
+    """
+    cache_key = session_date.isoformat()
+    cached = PREVIOUS_CLOSE_CACHE.get(cache_key)
+    if cached is None:
+        cached = {}
+        PREVIOUS_CLOSE_CACHE.clear()
+        PREVIOUS_CLOSE_CACHE[cache_key] = cached
+
+    result = {}
+    missing = []
+    for symbol in symbols:
+        symbol = symbol.upper()
+        if symbol in cached:
+            result[symbol] = cached[symbol]
+            continue
+
+        stored_close = get_previous_day_last_close(db, symbol, session_date)
+        if stored_close and stored_close > 0:
+            result[symbol] = stored_close
+            cached[symbol] = stored_close
+        else:
+            missing.append(symbol)
+
+    if not missing:
+        return result
+
+    api_key, secret_key = get_alpaca_credentials()
+    if not api_key or not secret_key:
+        return result
+
+    try:
+        client = StockHistoricalDataClient(api_key, secret_key)
+        for index in range(0, len(missing), 50):
+            chunk = missing[index:index + 50]
+            request = StockSnapshotRequest(symbol_or_symbols=chunk, feed=DataFeed.IEX)
+            snapshots = client.get_stock_snapshot(request)
+
+            for symbol in chunk:
+                snapshot = snapshots.get(symbol)
+                previous_bar = getattr(snapshot, "previous_daily_bar", None) if snapshot else None
+                previous_close = getattr(previous_bar, "close", None) if previous_bar else None
+                if previous_close is not None:
+                    previous_close = float(previous_close)
+                    if previous_close > 0:
+                        result[symbol] = previous_close
+                        cached[symbol] = previous_close
+    except Exception as exc:
+        print(f"Previous-close snapshot lookup failed: {exc}")
+
+    return result
 
 
 def get_previous_n_day_high(db: Session, symbol: str, session_date: date, days: int = 5):
@@ -102,6 +172,48 @@ def get_previous_n_day_highs_bulk(db: Session, symbols: list[str], session_date:
     return {row[0]: float(row[1]) for row in rows if row[1] is not None}
 
 
+def get_recent_n_day_highs_bulk(db: Session, symbols: list[str], session_date: date, days: int = 5) -> dict:
+    """Fetch prior 5-day highs only from a bounded 10-calendar-day range."""
+    if not symbols:
+        return {}
+
+    start_date = session_date - timedelta(days=10)
+    sql = text("""
+        SELECT symbol, CAST(start_time AS date) AS session_day, MAX(high) AS day_high
+        FROM candles_1m
+        WHERE symbol = ANY(CAST(:symbols AS text[]))
+          AND start_time >= CAST(:start_date AS timestamptz)
+          AND start_time < CAST(:session_date AS timestamptz)
+        GROUP BY symbol, CAST(start_time AS date)
+        ORDER BY symbol, session_day DESC
+    """)
+
+    rows = db.execute(sql, {
+        "symbols": [symbol.upper() for symbol in symbols],
+        "start_date": start_date.isoformat(),
+        "session_date": session_date.isoformat(),
+    }).fetchall()
+
+    highs_by_symbol = {}
+    seen_days = {}
+    for row in rows:
+        symbol = str(row.symbol).upper()
+        session_day = row.session_day
+        seen = seen_days.setdefault(symbol, [])
+        if len(seen) >= days:
+            continue
+        if session_day in seen:
+            continue
+        seen.append(session_day)
+        highs_by_symbol.setdefault(symbol, []).append(float(row.day_high))
+
+    return {
+        symbol: max(highs)
+        for symbol, highs in highs_by_symbol.items()
+        if highs
+    }
+
+
 def run_screener(
     db: Session,
     filters: Optional[ScreenerFilters] = None,
@@ -131,6 +243,7 @@ def run_screener(
         for row in live_symbols_query.distinct().all()
         if row and row[0]
     ]
+    previous_close_map = get_previous_close_map(db, live_symbols, today)
     results = []
 
     for sym in live_symbols:
@@ -159,7 +272,7 @@ def run_screener(
         last_price = latest_candle.close
         open_price = candles[-1].open
         session_date = candles[0].timestamp.date()
-        reference_close = get_previous_day_last_close(db, sym, session_date) or open_price
+        reference_close = previous_close_map.get(sym) or open_price
         percent_change = (
             (last_price - reference_close) / reference_close * 100
             if reference_close > 0 else 0
@@ -230,6 +343,7 @@ def run_breakout_screener(db: Session, lookback_days: int = 5):
     ]
 
     prev_high_map = get_previous_n_day_highs_bulk(db, live_symbols, today, lookback_days)
+    previous_close_map = get_previous_close_map(db, live_symbols, today)
     results = []
 
     for sym in live_symbols:
@@ -268,7 +382,7 @@ def run_breakout_screener(db: Session, lookback_days: int = 5):
         volumes = [c.volume for c in candles]
         open_price = candles[-1].open
         session_date = candles[0].timestamp.date()
-        reference_close = get_previous_day_last_close(db, sym, session_date) or open_price
+        reference_close = previous_close_map.get(sym) or open_price
         percent_change = (
             (last_price - reference_close) / reference_close * 100
             if reference_close > 0 else 0
@@ -382,47 +496,91 @@ def run_history_screener(
     filters: Optional[ScreenerFilters] = None,
     symbols: Optional[list[str]] = None,
 ):
-    """
-    Computes screener metrics from the history candles_1m table.
-    """
+    """Compute historical screener metrics with one bulk candle query."""
 
-    run = HistoryScreenerRun(config=filters.dict() if filters else None)
-    db.add(run)
-    db.flush()
+    filter_key = filters.dict() if filters else None
+    cache_key = (repr(filter_key), tuple(sorted(s.upper() for s in symbols)) if symbols else None)
+    cached = HISTORY_SCREENER_CACHE.get(cache_key)
+    if cached and monotonic() - cached[0] < HISTORY_SCREENER_CACHE_SECONDS:
+        return cached[1]
 
-    query = db.query(LatestCandle1m)
-
+    latest_query = db.query(LatestCandle1m.symbol)
     if filters is not None and filters.symbol:
-        query = query.filter(LatestCandle1m.symbol.ilike(f"%{filters.symbol}%"))
+        latest_query = latest_query.filter(LatestCandle1m.symbol.ilike(f"%{filters.symbol}%"))
     if symbols:
-        query = query.filter(
+        latest_query = latest_query.filter(
             LatestCandle1m.symbol.in_([symbol.upper() for symbol in symbols])
         )
 
-    results = []
-    latest_rows = query.order_by(LatestCandle1m.symbol).all()
+    live_symbols = [
+        str(row[0]).upper()
+        for row in latest_query.order_by(LatestCandle1m.symbol.asc()).all()
+        if row and row[0]
+    ]
 
-    for latest in latest_rows:
-        sym = latest.symbol
-        last_price = latest.close
+    if not live_symbols:
+        return []
 
-        candles = (
-            db.query(Candle1m)
-            .filter(Candle1m.symbol == sym)
-            .order_by(Candle1m.start_time.desc())
-            .limit(200)
-            .all()
+    lateral_sql = text("""
+        SELECT c.symbol, c.start_time, c.open, c.high, c.low, c.close, c.volume
+        FROM (SELECT unnest(CAST(:symbols AS text[])) AS symbol) s
+        CROSS JOIN LATERAL (
+            SELECT h.*
+            FROM candles_1m h
+            WHERE h.symbol = s.symbol
+            ORDER BY h.start_time DESC
+            LIMIT 200
+        ) c
+    """)
+
+    candle_rows = db.execute(lateral_sql, {"symbols": live_symbols}).fetchall()
+    candles_by_symbol = {}
+    for row in candle_rows:
+        candle = SimpleNamespace(
+            symbol=row.symbol,
+            start_time=row.start_time,
+            open=float(row.open),
+            high=float(row.high),
+            low=float(row.low),
+            close=float(row.close),
+            volume=int(row.volume),
         )
+        candles_by_symbol.setdefault(row.symbol.upper(), []).append(candle)
 
-        if not candles:
-            continue
+    if not candles_by_symbol:
+        return []
 
-        closes = [c.close for c in candles]
-        volumes = [c.volume for c in candles]
+    session_dates = {
+        symbol: candles[0].start_time.date()
+        for symbol, candles in candles_by_symbol.items()
+        if candles
+    }
+    common_session_date = max(session_dates.values()) if session_dates else ny_now().date()
+    prev_high_map = get_recent_n_day_highs_bulk(
+        db, live_symbols, common_session_date, days=5
+    )
 
-        open_price = closes[-1]
-        session_date = latest.start_time.date()
-        reference_close = get_previous_day_last_close(db, sym, session_date) or open_price
+    run = HistoryScreenerRun(config=filter_key)
+    db.add(run)
+    db.flush()
+
+    results = []
+    for sym in sorted(candles_by_symbol):
+        candles = candles_by_symbol[sym]
+        last_price = float(candles[0].close)
+        closes = [float(c.close) for c in candles]
+        volumes = [int(c.volume) for c in candles]
+
+        open_price = float(closes[-1])
+        session_date = candles[0].start_time.date()
+
+        reference_close = None
+        for candle in candles:
+            if candle.start_time.date() < session_date:
+                reference_close = float(candle.close)
+                break
+        reference_close = reference_close or open_price
+
         percent_change = (
             (last_price - reference_close) / reference_close * 100
             if reference_close > 0 else 0
@@ -430,20 +588,18 @@ def run_history_screener(
 
         total_volume = sum(volumes[:60])
         avg_volume = sum(volumes[:20]) / 20 if len(volumes) >= 20 else total_volume
+        first_60_volume = sum(c.volume for c in candles[:60])
         vwap = (
-            sum(c.close * c.volume for c in candles[:60]) /
-            sum(c.volume for c in candles[:60])
-            if sum(c.volume for c in candles[:60]) > 0 else last_price
+            sum(c.close * c.volume for c in candles[:60]) / first_60_volume
+            if first_60_volume > 0 else last_price
         )
 
         score, extra_data = score_history_screener(closes, volumes, last_price)
-        volume_ratio = None
-        if avg_volume > 0:
-            volume_ratio = total_volume / avg_volume
+        volume_ratio = total_volume / avg_volume if avg_volume > 0 else None
 
         sma_20 = extra_data.get("sma_20")
         sma_50 = extra_data.get("sma_50")
-        prev_5d_high = get_previous_n_day_high(db, sym, session_date, days=5)
+        prev_5d_high = prev_high_map.get(sym)
         rsi = extra_data.get("rsi_14")
         sma_cross = is_sma_bullish_crossover(closes)
         rsi_diverge = is_rsi_bullish_divergence(closes)
@@ -474,16 +630,21 @@ def run_history_screener(
             if filters.min_score is not None and score < filters.min_score:
                 continue
 
+        high = max(c.high for c in candles[:60])
+        low = min(c.low for c in candles[:60])
+        sparkline = get_sparkline(candles, limit=30)
+        updated_at = candles[0].start_time
+
         result = {
             "symbol": sym,
             "open": open_price,
             "last_price": last_price,
             "percent_change": round(percent_change, 2),
             "volume": total_volume,
-            "high": max(c.high for c in candles[:60]),
-            "low": min(c.low for c in candles[:60]),
+            "high": high,
+            "low": low,
             "vwap": round(vwap, 2),
-            "sparkline": get_sparkline(candles, limit=30),
+            "sparkline": sparkline,
             "score": score,
             "rsi": rsi,
             "sma_20": sma_20,
@@ -492,7 +653,7 @@ def run_history_screener(
             "rsi_bullish_divergence": rsi_diverge,
             "volume_ratio": round(volume_ratio, 2) if volume_ratio is not None else None,
             "data": extra_data,
-            "updated_at": latest.updated_at,
+            "updated_at": updated_at,
         }
 
         results.append(result)
@@ -500,19 +661,29 @@ def run_history_screener(
         db.add(HistoryScreenerResult(
             history_screener_run_id=run.id,
             symbol=sym,
-            scan_date=latest.updated_at,
+            scan_date=updated_at,
             last_price=last_price,
             volume=total_volume,
-            high=max(c.high for c in candles[:60]),
-            low=min(c.low for c in candles[:60]),
+            high=high,
+            low=low,
             vwap=round(vwap, 2),
             percent_change=round(percent_change, 2),
             score=score,
             data=extra_data,
-            sparkline=result["sparkline"],
+            sparkline=sparkline,
         ))
 
     run.completed_at = func.now()
     db.commit()
 
+    HISTORY_SCREENER_CACHE[cache_key] = (monotonic(), results)
+    if len(HISTORY_SCREENER_CACHE) > 20:
+        oldest_key = min(HISTORY_SCREENER_CACHE, key=lambda key: HISTORY_SCREENER_CACHE[key][0])
+        HISTORY_SCREENER_CACHE.pop(oldest_key, None)
+
     return results
+
+
+def clear_history_screener_cache():
+    """Clear cached history screener results after a data rebuild."""
+    HISTORY_SCREENER_CACHE.clear()

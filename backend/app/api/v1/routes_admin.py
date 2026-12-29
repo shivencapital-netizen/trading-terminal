@@ -1,7 +1,8 @@
 import re
+import threading
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -9,17 +10,20 @@ from sqlalchemy.orm import Session
 from alpaca.common.exceptions import APIError
 
 from app.core.market_hours import ny_now
-from app.db.session import get_db
+from app.db.session import get_db, SessionLocal
 from app.services.history_loader import (
     load_history_1m,
     load_history_1m_delta,
     load_history_1m_backfill_missing,
+    update_latest_candle_snapshot,
 )
 from app.services.live_loader import refresh_live_today_symbol, refresh_live_today_all
+from app.services.screener_engine import clear_history_screener_cache
 from app.models.instrument import Instrument
 from app.models.candles_1m import Candle1m
 from app.models.intraday import IntradayCandle
 from app.models.symbol_load_summary import SymbolLoadSummary
+from app.models.latest_candle_1m import LatestCandle1m
 
 router = APIRouter()
 
@@ -482,3 +486,103 @@ def delete_history_1m_api(
     db.commit()
 
     return {"deleted": deleted}
+
+
+# ---------------------------------------------------------
+# Rebuild Historical 1-Minute Candles
+# ---------------------------------------------------------
+HISTORY_REBUILD_JOB = {
+    "running": False,
+    "phase": "idle",
+    "scope": "all",
+    "years": 1,
+    "completed": 0,
+    "total": 0,
+    "inserted": 0,
+    "current_symbol": None,
+    "error": None,
+}
+
+
+def _run_history_rebuild(symbols: list[str], years: int):
+    global HISTORY_REBUILD_JOB
+    HISTORY_REBUILD_JOB.update({
+        "running": True,
+        "phase": "rebuilding",
+        "completed": 0,
+        "total": len(symbols),
+        "inserted": 0,
+        "current_symbol": None,
+        "error": None,
+    })
+
+    db = SessionLocal()
+    try:
+        for symbol in symbols:
+            symbol = symbol.upper()
+            HISTORY_REBUILD_JOB["current_symbol"] = symbol
+
+            db.query(Candle1m).filter(Candle1m.symbol == symbol).delete(synchronize_session=False)
+            db.query(LatestCandle1m).filter(LatestCandle1m.symbol == symbol).delete(synchronize_session=False)
+            db.commit()
+
+            try:
+                inserted = load_history_1m(db, symbol, years=years)
+                HISTORY_REBUILD_JOB["inserted"] += int(inserted or 0)
+                update_latest_candle_snapshot(db, symbol)
+            except Exception as exc:
+                HISTORY_REBUILD_JOB["error"] = f"{symbol}: {exc}"
+
+            HISTORY_REBUILD_JOB["completed"] += 1
+
+        clear_history_screener_cache()
+        HISTORY_REBUILD_JOB["phase"] = "completed"
+    except Exception as exc:
+        HISTORY_REBUILD_JOB["phase"] = "failed"
+        HISTORY_REBUILD_JOB["error"] = str(exc)
+    finally:
+        HISTORY_REBUILD_JOB["running"] = False
+        HISTORY_REBUILD_JOB["current_symbol"] = None
+        db.close()
+
+
+@router.post("/rebuild-history-1m")
+def rebuild_history_1m_api(
+    scope: str = "all",
+    years: int = 1,
+    symbols: Optional[list[str]] = Query(None),
+    db: Session = Depends(get_db),
+):
+    if HISTORY_REBUILD_JOB["running"]:
+        raise HTTPException(status_code=409, detail="A history rebuild is already running.")
+
+    years = max(1, min(years, 7))
+    if scope == "selected":
+        target_symbols = [str(symbol).strip().upper() for symbol in (symbols or []) if symbol]
+        target_symbols = list(dict.fromkeys(target_symbols))
+        if not target_symbols:
+            raise HTTPException(status_code=400, detail="Select at least one symbol.")
+    else:
+        target_symbols = get_all_symbols(db)
+
+    HISTORY_REBUILD_JOB["scope"] = scope
+    HISTORY_REBUILD_JOB["years"] = years
+    thread = threading.Thread(
+        target=_run_history_rebuild,
+        args=(target_symbols, years),
+        daemon=True,
+        name="history-candle-rebuild",
+    )
+    thread.start()
+
+    return {
+        "started": True,
+        "scope": scope,
+        "symbol_count": len(target_symbols),
+        "years": years,
+    }
+
+
+@router.get("/history-rebuild-status")
+def history_rebuild_status_api():
+    return dict(HISTORY_REBUILD_JOB)
