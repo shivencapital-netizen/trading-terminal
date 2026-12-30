@@ -155,61 +155,40 @@ def load_history_1m_delta_api(
     mode: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
-    """
-    Loads only new 1-minute bars for a symbol and updates the latest candle snapshot.
-    If no previous data exists, the endpoint will backfill the last `years` years.
-    """
+    """Load new candles for one symbol or start a background bulk job."""
     if symbol and mode == "backfill-missing":
         inserted = load_history_1m_backfill_missing(db, symbol, years)
-        return {
-            "symbol": symbol.upper(),
-            "inserted": inserted,
-            "mode": "backfill-missing",
-            "years": years,
-        }
+        return {"symbol": symbol.upper(), "inserted": inserted, "mode": "backfill-missing", "years": years}
 
     if symbol:
         inserted = load_history_1m_delta(db, symbol, years)
-        return {
-            "symbol": symbol.upper(),
-            "inserted": inserted
-        }
+        return {"symbol": symbol.upper(), "inserted": inserted}
+
+    if INCREMENTAL_LOAD_JOB["running"]:
+        raise HTTPException(status_code=409, detail="A bulk incremental load is already running.")
 
     if mode == "never":
         symbols = get_never_loaded_symbols(db)
-        total_inserted = 0
-        for symbol_name in symbols:
-            total_inserted += load_history_1m_delta(db, symbol_name, years)
-
-        return {
-            "symbol": "NEVER",
-            "symbol_count": len(symbols),
-            "inserted": total_inserted
-        }
-
-    if mode == "backfill-missing":
+        job_mode = "never"
+    elif mode == "backfill-missing":
         symbols = get_all_symbols(db)
-        total_inserted = 0
-        for symbol_name in symbols:
-            total_inserted += load_history_1m_backfill_missing(db, symbol_name, years)
+        job_mode = "backfill-missing"
+    else:
+        symbols = get_all_symbols(db)
+        job_mode = "all"
 
-        return {
-            "symbol": "ALL",
-            "symbol_count": len(symbols),
-            "inserted": total_inserted,
-            "mode": "backfill-missing",
-            "years": years,
-        }
-
-    symbols = get_all_symbols(db)
-    total_inserted = 0
-    for symbol_name in symbols:
-        total_inserted += load_history_1m_delta(db, symbol_name, years)
-
+    thread = threading.Thread(
+        target=_run_incremental_load_job,
+        args=(symbols, job_mode, years),
+        daemon=True,
+    )
+    thread.start()
     return {
-        "symbol": "ALL",
+        "started": True,
+        "symbol": "NEVER" if job_mode == "never" else "ALL",
         "symbol_count": len(symbols),
-        "inserted": total_inserted
+        "mode": job_mode,
+        "years": years,
     }
 
 
@@ -586,3 +565,96 @@ def rebuild_history_1m_api(
 @router.get("/history-rebuild-status")
 def history_rebuild_status_api():
     return dict(HISTORY_REBUILD_JOB)
+
+
+# ---------------------------------------------------------
+# Incremental Load Job for Background Worker
+# ---------------------------------------------------------
+INCREMENTAL_LOAD_JOB = {
+    "running": False,
+    "phase": "idle",
+    "mode": None,
+    "completed": 0,
+    "total": 0,
+    "inserted": 0,
+    "current_symbol": None,
+    "error": None,
+}
+
+
+def _run_incremental_load_job(symbols: list[str], mode: str, years: int):
+    global INCREMENTAL_LOAD_JOB
+    INCREMENTAL_LOAD_JOB.update({
+        "running": True,
+        "phase": "running",
+        "mode": mode,
+        "completed": 0,
+        "total": len(symbols),
+        "inserted": 0,
+        "current_symbol": None,
+        "error": None,
+    })
+
+    db = SessionLocal()
+    try:
+        for symbol in symbols:
+            INCREMENTAL_LOAD_JOB["current_symbol"] = symbol
+            try:
+                if mode == "backfill-missing":
+                    inserted = load_history_1m_backfill_missing(db, symbol, years)
+                else:
+                    inserted = load_history_1m_delta(db, symbol, years)
+                INCREMENTAL_LOAD_JOB["inserted"] += int(inserted or 0)
+            except Exception as exc:
+                INCREMENTAL_LOAD_JOB["error"] = (
+                    f"{symbol}: {exc}" if not INCREMENTAL_LOAD_JOB["error"]
+                    else f"{INCREMENTAL_LOAD_JOB['error']}; {symbol}: {exc}"
+                )
+            finally:
+                INCREMENTAL_LOAD_JOB["completed"] += 1
+
+        INCREMENTAL_LOAD_JOB["phase"] = "completed"
+    except Exception as exc:
+        INCREMENTAL_LOAD_JOB["phase"] = "failed"
+        INCREMENTAL_LOAD_JOB["error"] = str(exc)
+    finally:
+        INCREMENTAL_LOAD_JOB["running"] = False
+        INCREMENTAL_LOAD_JOB["current_symbol"] = None
+        db.close()
+
+
+@router.post("/run-incremental-load")
+def run_incremental_load_api(
+    mode: str = "delta",
+    years: int = 1,
+    symbols: Optional[list[str]] = Query(None),
+    db: Session = Depends(get_db),
+):
+    if INCREMENTAL_LOAD_JOB["running"]:
+        raise HTTPException(status_code=409, detail="A bulk incremental load is already running.")
+
+    if mode == "never":
+        symbols = get_never_loaded_symbols(db)
+        thread = threading.Thread(target=_run_incremental_load_job, args=(symbols, "never", years), daemon=True)
+        thread.start()
+        return {"started": True, "symbol": "NEVER", "symbol_count": len(symbols), "mode": "never"}
+
+    if mode == "backfill-missing":
+        if INCREMENTAL_LOAD_JOB["running"]:
+            raise HTTPException(status_code=409, detail="A bulk incremental load is already running.")
+        symbols = get_all_symbols(db)
+        thread = threading.Thread(target=_run_incremental_load_job, args=(symbols, "backfill-missing", years), daemon=True)
+        thread.start()
+        return {"started": True, "symbol": "ALL", "symbol_count": len(symbols), "mode": "backfill-missing", "years": years}
+
+    if INCREMENTAL_LOAD_JOB["running"]:
+        raise HTTPException(status_code=409, detail="A bulk incremental load is already running.")
+    symbols = get_all_symbols(db)
+    thread = threading.Thread(target=_run_incremental_load_job, args=(symbols, "all", years), daemon=True)
+    thread.start()
+    return {"started": True, "symbol": "ALL", "symbol_count": len(symbols), "mode": "all", "years": years}
+
+
+@router.get("/incremental-load-status")
+def incremental_load_status_api():
+    return dict(INCREMENTAL_LOAD_JOB)

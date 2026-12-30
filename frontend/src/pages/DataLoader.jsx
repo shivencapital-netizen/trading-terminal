@@ -31,6 +31,15 @@ export default function DataLoader() {
   const [refreshSymbol, setRefreshSymbol] = useState("");
   const [instrumentSymbol, setInstrumentSymbol] = useState("");
   const [instruments, setInstruments] = useState([]);
+  const [incrementalJob, setIncrementalJob] = useState({
+    running: false,
+    phase: "idle",
+    completed: 0,
+    total: 0,
+    inserted: 0,
+    current_symbol: null,
+    error: null,
+  });
 
   const runIncremental = async (e) => {
     e.preventDefault();
@@ -57,15 +66,25 @@ export default function DataLoader() {
       const data = await parseJsonResponse(res);
 
       if (res.ok) {
-        if (incrementalScope === "never") {
-          setMessage(
-            `✅ Loaded ${data.inserted} candles for ${data.symbol_count || 0} never-loaded symbols`
-          );
+        if (data.started) {
+          setIncrementalJob({
+            running: true,
+            phase: "running",
+            completed: 0,
+            total: data.symbol_count || 0,
+            inserted: 0,
+            current_symbol: null,
+            error: null,
+          });
+          setMessage(`⏳ Incremental update started for ${data.symbol_count || 0} symbols. Processing in the background...`);
+        } else if (incrementalScope === "never") {
+          setMessage(`✅ Loaded ${data.inserted} candles for ${data.symbol_count || 0} never-loaded symbols`);
+          setLoading(false);
         } else if (incrementalScope === "backfill-missing") {
-          setMessage(
-            `✅ Backfilled missing candles: ${data.inserted} rows across ${data.symbol_count || 0} symbols (${backfillYears} years window)`
-          );
+          setMessage(`✅ Backfilled missing candles: ${data.inserted} rows across ${data.symbol_count || 0} symbols (${backfillYears} years window)`);
+          setLoading(false);
         } else {
+          setLoading(false);
           setMessage(`✅ Incremental loaded ${data.inserted} candles for ${data.symbol}`);
         }
         setIncrementalSymbol("");
@@ -330,10 +349,42 @@ export default function DataLoader() {
     }
   };
 
+  const fetchIncrementalJobStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/admin/incremental-load-status`);
+      if (!res.ok) return;
+      const data = await parseJsonResponse(res);
+      setIncrementalJob(data);
+
+      if (data.phase === "completed") {
+        setLoading(false);
+        setMessage(data.error
+          ? `⚠️ Incremental update completed with warnings: ${data.inserted} new candles across ${data.completed}/${data.total} symbols. ${data.error}`
+          : `✅ Incremental update completed: ${data.inserted} new candles across ${data.completed}/${data.total} symbols`);
+        await fetchSymbolStatus();
+      } else if (data.phase === "failed") {
+        setLoading(false);
+        setMessage(`❌ Incremental update failed: ${data.error || "Unknown error"}`);
+      }
+    } catch (err) {
+      console.error("Incremental status fetch error:", err);
+    }
+  };
+
   // Fetch status on mount
   useEffect(() => {
     refreshStatusViews();
   }, []);
+
+  useEffect(() => {
+    fetchIncrementalJobStatus();
+  }, []);
+
+  useEffect(() => {
+    if (!incrementalJob.running) return undefined;
+    const intervalId = window.setInterval(fetchIncrementalJobStatus, 3000);
+    return () => window.clearInterval(intervalId);
+  }, [incrementalJob.running]);
 
   return (
     <div style={{ padding: "20px", maxWidth: "1200px" }}>
@@ -560,6 +611,27 @@ export default function DataLoader() {
               </button>
             </div>
           </form>
+
+          {incrementalJob.running && (
+            <div style={{ marginTop: "15px", padding: "12px", background: "#e9f2ff", borderRadius: "6px", border: "1px solid #b6d4fe" }}>
+              <div style={{ fontWeight: "bold", marginBottom: "6px" }}>
+                Processing {incrementalJob.current_symbol || "symbols"}: {incrementalJob.completed}/{incrementalJob.total}
+              </div>
+              <div style={{ height: "8px", background: "#d0d7de", borderRadius: "999px", overflow: "hidden" }}>
+                <div
+                  style={{
+                    height: "100%",
+                    width: `${incrementalJob.total ? Math.round((incrementalJob.completed / incrementalJob.total) * 100) : 0}%`,
+                    background: "#28a745",
+                    transition: "width 150ms ease",
+                  }}
+                />
+              </div>
+              <div style={{ marginTop: "6px", fontSize: "12px", color: "#555" }}>
+                {incrementalJob.inserted} new candles inserted
+              </div>
+            </div>
+          )}
 
           <div style={{ height: "1px", background: "#ddd", margin: "30px 0" }} />
 

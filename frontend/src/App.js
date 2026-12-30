@@ -6,6 +6,7 @@ import MAScreener from "./pages/MAScreener";
 import RSIScreener from "./pages/RSIScreener";
 import ATHScreener from "./pages/ATHScreener";
 import BacktestLab from "./pages/BacktestLab";
+import RuleSetup from "./pages/RuleSetup";
 
 function App() {
   const [currentPage, setCurrentPage] = useState("screener");
@@ -157,6 +158,13 @@ function App() {
         >
           🧪 Backtest Lab
         </button>
+        <button
+          className={`app-nav__button${currentPage === "rules" ? " app-nav__button--active" : ""}`}
+          onClick={() => setCurrentPage("rules")}
+          type="button"
+        >
+          🧭 Rule Setup
+        </button>
       </div>
 
       {/* Page Content */}
@@ -173,6 +181,7 @@ function App() {
         {currentPage === "ath" && <ATHScreener />}
         {currentPage === "admin" && <Admin theme={theme} onThemeChange={setTheme} />}
         {currentPage === "backtest" && <BacktestLab />}
+        {currentPage === "rules" && <RuleSetup />}
       </div>
     </div>
   );
